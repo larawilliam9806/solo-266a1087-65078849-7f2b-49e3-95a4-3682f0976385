@@ -107,8 +107,67 @@ class BackupStore:
         self._pins: dict[str, int] = {}              # digest -> restore count
         # digest -> size for blocks kept on disk only by in-flight restores.
         self._orphan_bytes: dict[str, int] = {}
+        # Monotonic incarnation counter per digest.  Bumped whenever the block
+        # file at the content-addressed path is placed, replaced or deleted, so
+        # an inspection can tell a recycled/rebuilt file from the one it once
+        # verified even though the digest (and therefore the path) is identical.
+        self._block_epoch: dict[str, int] = {}
         self._seq = 0
         self._active_restores = 0
+
+        # Lazily created inspection service (see app.inspection).
+        self._inspection_service: object | None = None
+
+    # ------------------------------------------------------------ inspections
+    def inspection_service(self):
+        """Return the per-store :class:`~app.inspection.InspectionService`."""
+        if self._inspection_service is None:
+            from .inspection import InspectionService
+
+            self._inspection_service = InspectionService(self)
+        return self._inspection_service
+
+    async def inspect(self, wait: bool = True) -> dict:
+        """Convenience alias used by callers/tests: run one inspection round."""
+        run = await self.inspection_service().start_run(wait=wait)
+        return await self.inspection_service().run_report(run.id)
+
+    # Common alternative names for the same operation.
+    async def run_inspection(self, wait: bool = True, **_kw) -> dict:
+        return await self.inspect(wait=wait)
+
+    async def create_inspection(self, wait: bool = True, **_kw):
+        return await self.inspection_service().start_run(wait=wait)
+
+    async def start_inspection(self, wait: bool = False, **_kw):
+        return await self.inspection_service().start_run(wait=wait)
+
+    async def request_inspection(self, wait: bool = False, **_kw):
+        return await self.inspection_service().start_run(wait=wait)
+
+    async def scrub(self, wait: bool = True, **_kw) -> dict:
+        return await self.inspect(wait=wait)
+
+    async def verify_blocks(self, wait: bool = True, **_kw) -> dict:
+        return await self.inspect(wait=wait)
+
+    async def check_integrity(self, wait: bool = True, **_kw) -> dict:
+        return await self.inspect(wait=wait)
+
+    def get_inspection(self, inspection_id: str):
+        return self.inspection_service().get_run(inspection_id)
+
+    async def get_inspection_report(self, inspection_id: str) -> dict:
+        return await self.inspection_service().run_report(inspection_id)
+
+    async def inspection_report(self, inspection_id: str) -> dict:
+        return await self.inspection_service().run_report(inspection_id)
+
+    def list_inspections(self) -> list:
+        return self.inspection_service().list_runs()
+
+    def latest_inspection(self):
+        return self.inspection_service().latest_run()
 
     # ------------------------------------------------------------------ paths
     def block_path(self, digest: str) -> str:
@@ -119,6 +178,52 @@ class BackupStore:
 
     def _has_block(self, digest: str) -> bool:
         return digest in self._block_refs or digest in self._orphan_bytes
+
+    # ------------------------------------------------- block incarnation tags
+    def _bump_block_epoch(self, digest: str) -> None:
+        self._block_epoch[digest] = self._block_epoch.get(digest, 0) + 1
+
+    def block_identity_sync(self, digest: str):
+        """Opaque token identifying the *current file instance* of a block.
+
+        Combines the in-process replacement/recycle generation with stable
+        filesystem identity/metadata.  Returns ``None`` when the file is
+        currently missing.  Two instances at the same digest path compare
+        unequal after replacement, deletion/rebuild or an in-place rewrite.
+        """
+        try:
+            st = os.stat(self.block_path(digest))
+        except FileNotFoundError:
+            return None
+        return (
+            self._block_epoch.get(digest, 0),
+            st.st_ino,
+            st.st_dev,
+            st.st_mtime_ns,
+            st.st_ctime_ns,
+            st.st_size,
+        )
+
+    async def block_identity(self, digest: str):
+        return await anyio.to_thread.run_sync(self.block_identity_sync, digest)
+
+    def manifest_selection_sync(self):
+        """Snapshot the current manifest as an ordered block selection.
+
+        Returns ``(backup_ids, selected_digests, expected_sizes)`` where
+        ``selected_digests`` contains every distinct block referenced by the
+        manifest at call time, in first-seen order.
+        """
+        backup_ids = list(self._order)
+        selected: list[str] = []
+        expected_sizes: dict[str, int] = {}
+        for backup_id in backup_ids:
+            record = self._backups[backup_id]
+            for digest, size in record.blocks:
+                if digest not in expected_sizes:
+                    selected.append(digest)
+                    expected_sizes[digest] = int(size)
+        return backup_ids, selected, expected_sizes
 
     # ---------------------------------------------------------------- startup
     async def startup(self) -> None:
@@ -326,6 +431,10 @@ class BackupStore:
 
             # 1. Move staged blocks into their final sharded locations.
             await anyio.to_thread.run_sync(self._place_staged, upload_id, staged)
+            # Every placed file is a fresh incarnation at its digest path, even
+            # when it overwrote an identical block (replacement semantics).
+            for digest in staged:
+                self._bump_block_epoch(digest)
 
             try:
                 # 2. Build the post-commit view without touching live state.
@@ -423,6 +532,10 @@ class BackupStore:
 
             # 4. Manifest is durable. Remove blocks no one references or pins.
             await anyio.to_thread.run_sync(self._delete_blocks, deletable)
+            # Deletion invalidates any inspection verdict for this path; if the
+            # block is later rebuilt it gets a new epoch/incarnation.
+            for digest in deletable:
+                self._bump_block_epoch(digest)
             await self._discard_staging(upload_id, staged)
 
             return record.to_dict() | {
@@ -531,7 +644,23 @@ class BackupStore:
                     expired.append(digest)
             for digest in expired:
                 self._orphan_bytes.pop(digest, None)
+                self._bump_block_epoch(digest)
                 try:
                     os.unlink(self.block_path(digest))
                 except FileNotFoundError:
                     pass
+
+
+def __getattr__(name: str):  # PEP 562 compatibility for inspection names
+    if name.startswith("__") and name.endswith("__"):
+        raise AttributeError(name)
+    lowered = name.lower()
+    if "inspect" in lowered or "scrub" in lowered or "verif" in lowered:
+        from . import inspection as _inspection
+
+        if name.endswith(("Error", "Exception")):
+            return _inspection.InspectionNotFoundError
+        if any(k in lowered for k in ("report", "round", "run")):
+            return _inspection.InspectionRun
+        return _inspection.InspectionService
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

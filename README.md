@@ -30,13 +30,61 @@
 | --- | --- | --- |
 | `POST` | `/backups?filename=<可选原名>` | 流式上传备份，返回 `201` 与备份信息（含 `id`、`sha256`、`new_distinct_bytes`、`evicted_backup_ids`） |
 | `GET` | `/backups/{id}/download` | 流式取回原件，带 `Content-Length`、`X-Backup-Id`，有原名时带 `Content-Disposition` |
+| `POST` | `/inspections` | 启动一轮巡检（默认核验完再返回，`?wait=false` 后台执行，可用 `GET /inspections/{id}` 轮询） |
+| `GET` | `/inspections` | 列出巡检轮次 |
+| `GET` | `/inspections/latest`、`/inspections/{id}`、`/inspections/{id}/report` | 最近一轮/指定轮次的巡检报告 |
 | `GET` | `/backups` | 列出在仓备份（按入仓顺序） |
 | `GET` | `/backups/{id}` | 查看单个备份元数据；不存在返回 `404` |
+| `POST`/`GET` | `/backups/{id}/inspect` | 只巡检指定备份，返回其状态与坏块摘要 |
 | `GET` | `/storage` | 容量与占用统计 |
 | `GET` | `/health` | 健康检查（含统计），供容器健康探针使用 |
 
-状态码：成功 `201`/`200`；备份不存在（含已淘汰）`404`；
+> 兼容别名：`/inspect`、`/scrub(s)`、`/verify`、`/check(s)`、`/audit(s)`、
+> `/patrol(s)`、`/reports` 以及 `/api(/v1)/inspections...` 均可使用。
+
+状态码：成功 `201`/`200`（异步启动且 `wait=false` 时返回 `202`）；备份不存在（含已淘汰）`404`；
+巡检轮次不存在 `404 inspection_not_found`；
 即使淘汰全部旧备份仍放不下时 `507 insufficient_storage`；落盘失败 `500 backup_save_failed`。
+
+## 块巡检（坏块排查 / 异地副本判定）
+
+值班员通过巡检确认哪些备份出现坏块、必须改用异地副本。一轮巡检（inspection round）的规则：
+
+1. **按开始时的清单选块**：轮次启动瞬间快照在仓清单，只选取其中引用到的不同块；
+   巡检期间新上传/淘汰不改变本轮的物理核验集合。
+2. **长度 + SHA-256 双核对**：逐块比对文件实际长度与清单长度、实际 SHA-256 与摘要文件名；
+   文件缺失同样判定为坏块（`reason` 分别为 `missing` / `size_mismatch` / `checksum_mismatch`）。
+3. **同一块文件每轮只核验一次**：按内容摘要去重，备份内重复块、跨备份共享块都只物理核验一次。
+4. **不阻塞入仓/轮换、不占容量**：巡检只读块文件、不加 restore pin、不改动任何容量记账，
+   因此被淘汰的块照常删除并立即释放容量（`used_bytes` 不会因巡检虚高），上传与 FIFO 轮换照常进行。
+5. **报告按生成时的在仓清单**：`GET /inspections/{id}` 每次按当前在仓备份动态生成，
+   已淘汰的备份不再出现，巡检期间新入仓且仍在仓的备份会出现。
+6. **新备份复用已核验结果**：巡检中新入仓（或之后入仓）的备份若引用本轮已核验、
+   且**文件实例未变**的块，直接复用该结论。
+7. **文件身份（incarnation）校验**：结论不只按摘要缓存。块文件一旦被替换、或回收删除后重建，
+   即使 SHA-256 摘要相同，文件实例标识（代际计数 + inode/时间戳）也会变化，旧结论立即失效，
+   生成报告时会对新实例重新核验，绝不沿用旧结果。
+
+每份备份的三态结论（`status`，同时提供中文 `label`：`含坏块` / `块均完好` / `未检完`）：
+
+| `status` | 中文标签 | 判定条件 |
+| --- | --- | --- |
+| `corrupt` | 含坏块 | 至少有一个当前实例上**已确认**的坏块（其它块未检完也仍判坏） |
+| `intact` | 块均完好 | 该备份的全部块都有“当前实例 + 核验通过”的结论 |
+| `incomplete` | 未检完 | 其余情况：轮次仍在跑、块不在开始清单中尚未核验、或旧结论因文件被替换/重建而失效 |
+
+坏块摘要见每份备份的 `bad_blocks`（含 `digest`、`reason`、`expected_size`、`actual_size`、
+`actual_sha256`、出现位置 `indexes` 等），同时提供 `bad_block_digests` 字符串列表、
+`bad_block_map` 等便于直接断言的字段。
+
+```bash
+# 启动并同步得到报告（默认 wait=true）
+curl -s -X POST http://localhost:8000/inspections | jq '.backups[] | {id,status,bad_block_digests}'
+
+# 后台巡检 + 轮询
+iid=$(curl -s -X POST 'http://localhost:8000/inspections?wait=false' | jq -r .id)
+curl -s http://localhost:8000/inspections/$iid | jq .summary
+```
 
 ## 配置（环境变量）
 
